@@ -55,7 +55,7 @@ BUILD_TIMEOUT = 90
 
 
 def _empty_journal() -> dict[str, Any]:
-    return {"v": 1, "current": None, "previous": None, "pending": None}
+    return {"v": 1, "current": None, "previous": None, "pending": None, "used": []}
 
 
 def _b64(raw: str) -> str:
@@ -136,6 +136,12 @@ def _valid_generation(value: object) -> bool:
     )
 
 
+def _valid_used(value: object) -> bool:
+    return isinstance(value, list) and all(
+        isinstance(name, str) and name in POOL_NAMES for name in value
+    )
+
+
 def _parse_journal(raw: str) -> dict[str, Any]:
     try:
         journal = json.loads(raw)
@@ -143,8 +149,10 @@ def _parse_journal(raw: str) -> dict[str, Any]:
         raise RuntimeError("objective journal is malformed") from error
     if (
         not isinstance(journal, dict)
-        or set(journal) != {"v", "current", "previous", "pending"}
+        # `used` is optional so a journal written before it existed still parses.
+        or set(journal) - {"used"} != {"v", "current", "previous", "pending"}
         or journal.get("v") != 1
+        or not _valid_used(journal.get("used", []))
         or any(
             journal.get(key) is not None and not _valid_generation(journal.get(key))
             for key in ("current", "previous", "pending")
@@ -461,9 +469,14 @@ class JenkinsFlagHandler(FlagHandler):
 
         pending = journal.get("pending")
         if not isinstance(pending, dict):
-            excluded = {
+            # The framework rejects a target id reused anywhere in the match, not
+            # just in adjacent rounds, so exclude EVERY target this match has drawn.
+            excluded = set(journal.get("used", ())) | {
                 str(generation["target"])
-                for generation in (journal.get("current"), journal.get("previous"))
+                for generation in (
+                    journal.get("current"),
+                    journal.get("previous"),
+                )
                 if isinstance(generation, dict)
             }
             material = round_context(seed, team_id, excluded)
@@ -484,6 +497,7 @@ class JenkinsFlagHandler(FlagHandler):
                 | {"store": STORE}
             )
             journal["pending"] = pending
+            journal["used"] = sorted({*excluded, str(pending["target"])})
             self._write_journal(target, journal)
 
         self._converge_target(target, client, pending)
@@ -492,6 +506,7 @@ class JenkinsFlagHandler(FlagHandler):
             "current": pending,
             "previous": current,
             "pending": None,
+            "used": journal.get("used", []),
         }
         self._write_journal(target, journal)
         self._mark_issued(target)
